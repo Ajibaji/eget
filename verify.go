@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"strings"
 )
 
 type Verifier interface {
@@ -32,9 +33,9 @@ type Sha256Verifier struct {
 }
 
 func NewSha256Verifier(expectedHex string) (*Sha256Verifier, error) {
-	expected, _ := hex.DecodeString(expectedHex)
-	if len(expected) != sha256.Size {
-		return nil, fmt.Errorf("sha256sum (%s) too small: %d bytes decoded", expectedHex, len(expectedHex))
+	expected, err := hex.DecodeString(expectedHex)
+	if err != nil || len(expected) != sha256.Size {
+		return nil, fmt.Errorf("invalid sha256sum (%s): must be 64 hex characters", expectedHex)
 	}
 	return &Sha256Verifier{
 		Expected: expected,
@@ -74,17 +75,14 @@ func (s256 *Sha256AssetVerifier) Verify(b []byte) error {
 	if err != nil {
 		return err
 	}
-	expected := make([]byte, sha256.Size)
-	n, err := hex.Decode(expected, data)
-	if n < sha256.Size {
-		return fmt.Errorf("sha256sum (%s) too small: %d bytes decoded", string(data), n)
+	// format is "<hex>" or "<hex>  <filename>"
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return fmt.Errorf("empty checksum file %s", s256.AssetURL)
 	}
-	sum := sha256.Sum256(b)
-	if bytes.Equal(sum[:], expected[:n]) {
-		return nil
+	v, err := NewSha256Verifier(fields[0])
+	if err != nil {
+		return err
 	}
-	return &Sha256Error{
-		Expected: expected[:n],
-		Got:      sum[:],
-	}
+	return v.Verify(b)
 }

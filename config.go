@@ -6,9 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/jessevdk/go-flags"
 	"github.com/zyedidia/eget/home"
 )
 
@@ -30,7 +30,6 @@ type ConfigRepository struct {
 	AssetFilters []string `toml:"asset_filters"`
 	DownloadOnly bool     `toml:"download_only"`
 	File         string   `toml:"file"`
-	Name         string   `toml:"name"`
 	Quiet        bool     `toml:"quiet"`
 	ShowHash     bool     `toml:"show_hash"`
 	Source       bool     `toml:"download_source"`
@@ -40,11 +39,11 @@ type ConfigRepository struct {
 	UpgradeOnly  bool     `toml:"upgrade_only"`
 	Verify       string   `toml:"verify_sha256"`
 	DisableSSL   bool     `toml:"disable_ssl"`
+	Binary       string   `toml:"binary"`
 }
 
 type Config struct {
 	Meta struct {
-		Keys     []string
 		MetaData *toml.MetaData
 	}
 	Global       ConfigGlobal `toml:"global"`
@@ -61,116 +60,54 @@ func LoadConfigurationFile(path string) (Config, error) {
 
 	meta, err = toml.DecodeFile(path, &conf.Repositories)
 
-	conf.Meta.Keys = make([]string, len(meta.Keys()))
-
-	for i, key := range meta.Keys() {
-		conf.Meta.Keys[i] = key.String()
-	}
-
 	conf.Meta.MetaData = &meta
 
 	return conf, err
 }
 
 func GetOSConfigPath(homePath string) string {
-	var configDir string
-
-	defaultConfig := map[string]string{
-		"windows": "LocalAppData",
-		"default": ".config",
-	}
-
-	var goos string
-	switch runtime.GOOS {
-	case "windows":
+	configDir := os.Getenv("XDG_CONFIG_HOME")
+	fallback := ".config"
+	if runtime.GOOS == "windows" {
 		configDir = os.Getenv("LOCALAPPDATA")
-		goos = "windows"
-	default:
-		configDir = os.Getenv("XDG_CONFIG_HOME")
-		goos = "default"
+		fallback = "LocalAppData"
 	}
-
 	if configDir == "" {
-		configDir = filepath.Join(homePath, defaultConfig[goos])
+		configDir = filepath.Join(homePath, fallback)
 	}
-
 	return filepath.Join(configDir, "eget", "eget.toml")
 }
 
 func InitializeConfig() (*Config, error) {
-	var err error
-	var config Config
-
 	homePath, _ := os.UserHomeDir()
-	appName := "eget"
-
-	if configFilePath, ok := os.LookupEnv("EGET_CONFIG"); ok {
-		if config, err = LoadConfigurationFile(configFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%s: %w", configFilePath, err)
-		}
-	} else {
-		configFilePath := homePath + "/." + appName + ".toml"
-		if config, err = LoadConfigurationFile(configFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%s: %w", configFilePath, err)
-		}
+	first := filepath.Join(homePath, ".eget.toml")
+	if p, ok := os.LookupEnv("EGET_CONFIG"); ok {
+		first = p
 	}
 
-	if err != nil {
-		configFilePath := appName + ".toml"
-		if config, err = LoadConfigurationFile(configFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%s: %w", configFilePath, err)
+	// the first config file that exists wins
+	var config Config
+	found := false
+	for _, p := range []string{first, "eget.toml", GetOSConfigPath(homePath)} {
+		c, err := LoadConfigurationFile(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		config, found = c, true
+		break
 	}
-
-	configFallBackPath := GetOSConfigPath(homePath)
-	if err != nil && configFallBackPath != "" {
-		if config, err = LoadConfigurationFile(configFallBackPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%s: %w", configFallBackPath, err)
-		}
-	}
-
-	if err != nil {
-		config = Config{
-			Global: ConfigGlobal{
-				All:          false,
-				DownloadOnly: false,
-				GithubToken:  "",
-				Quiet:        false,
-				ShowHash:     false,
-				Source:       false,
-				UpgradeOnly:  false,
-			},
-			Repositories: make(map[string]ConfigRepository, 0),
-		}
-
-		return &config, nil
+	if !found {
+		return &Config{Repositories: map[string]ConfigRepository{}}, nil
 	}
 
 	delete(config.Repositories, "global")
 
-	// set default global values
-	if !config.Meta.MetaData.IsDefined("global", "all") {
-		config.Global.All = false
-	}
-
-	if !config.Meta.MetaData.IsDefined("global", "github_token") {
-		config.Global.GithubToken = ""
-	}
-
-	if !config.Meta.MetaData.IsDefined("global", "quiet") {
-		config.Global.Quiet = false
-	}
-
-	if !config.Meta.MetaData.IsDefined("global", "download_only") {
-		config.Global.DownloadOnly = false
-	}
-
-	if !config.Meta.MetaData.IsDefined("global", "show_hash") {
-		config.Global.ShowHash = false
-	}
-
-	if !config.Meta.MetaData.IsDefined("global", "upgrade_only") {
-		config.Global.UpgradeOnly = false
+	// the global target is always a directory, even before it exists
+	if t := config.Global.Target; t != "" && !os.IsPathSeparator(t[len(t)-1]) {
+		config.Global.Target = t + string(filepath.Separator)
 	}
 
 	// set default repository values
@@ -208,6 +145,14 @@ func InitializeConfig() (*Config, error) {
 			repo.Source = config.Global.Source
 		}
 
+		if !config.Meta.MetaData.IsDefined(name, "system") {
+			repo.System = config.Global.System
+		}
+
+		if !config.Meta.MetaData.IsDefined(name, "file") {
+			repo.File = config.Global.File
+		}
+
 		config.Repositories[name] = repo
 	}
 
@@ -221,8 +166,28 @@ func update[T any](config T, cli *T) T {
 	return *cli
 }
 
+// substituteTemplateVars replaces {{.OS}} and {{.Arch}} in asset filter strings
+// with the actual OS and architecture values based on the system parameter.
+func substituteTemplateVars(filter string, system string) string {
+	goos := runtime.GOOS
+	goarch := runtime.GOARCH
+
+	// If system is specified, parse it to extract OS and Arch
+	if system != "" && system != "all" {
+		parts := strings.Split(system, "/")
+		if len(parts) >= 2 {
+			goos = parts[0]
+			goarch = parts[1]
+		}
+	}
+
+	result := strings.ReplaceAll(filter, "{{.OS}}", goos)
+	result = strings.ReplaceAll(result, "{{.Arch}}", goarch)
+	return result
+}
+
 // Move the loaded configuration file global options into the opts variable
-func SetGlobalOptionsFromConfig(config *Config, parser *flags.Parser, opts *Flags, cli CliFlags) error {
+func SetGlobalOptionsFromConfig(config *Config, opts *Flags, cli CliFlags) error {
 	if config.Global.GithubToken != "" && os.Getenv("EGET_GITHUB_TOKEN") == "" {
 		os.Setenv("EGET_GITHUB_TOKEN", config.Global.GithubToken)
 	}
@@ -237,7 +202,7 @@ func SetGlobalOptionsFromConfig(config *Config, parser *flags.Parser, opts *Flag
 	}
 	opts.Output = expanded
 	opts.System = update(config.Global.System, cli.System)
-	opts.ExtractFile = update("", cli.ExtractFile)
+	opts.ExtractFile = update(config.Global.File, cli.ExtractFile)
 	opts.All = update(config.Global.All, cli.All)
 	opts.Quiet = update(config.Global.Quiet, cli.Quiet)
 	opts.DLOnly = update(config.Global.DownloadOnly, cli.DLOnly)
@@ -247,32 +212,56 @@ func SetGlobalOptionsFromConfig(config *Config, parser *flags.Parser, opts *Flag
 	opts.Verify = update("", cli.Verify)
 	opts.Remove = update(false, cli.Remove)
 	opts.DisableSSL = update(false, cli.DisableSSL)
+	bin, err := home.Expand(update("", cli.Binary))
+	if err != nil {
+		return err
+	}
+	opts.Binary = bin
+	if opts.Binary == "" {
+		opts.Binary = opts.Output
+	}
 	return nil
 }
 
 // Move the loaded configuration file project options into the opts variable
-func SetProjectOptionsFromConfig(config *Config, parser *flags.Parser, opts *Flags, cli CliFlags, projectName string) error {
-	for name, repo := range config.Repositories {
-		if name == projectName {
-			opts.All = update(repo.All, cli.All)
-			opts.Asset = update(repo.AssetFilters, cli.Asset)
-			opts.DLOnly = update(repo.DownloadOnly, cli.DLOnly)
-			opts.ExtractFile = update(repo.File, cli.ExtractFile)
-			opts.Hash = update(repo.ShowHash, cli.Hash)
-			targ, err := home.Expand(repo.Target)
-			if err != nil {
-				return err
-			}
-			opts.Output = update(targ, cli.Output)
-			opts.Quiet = update(repo.Quiet, cli.Quiet)
-			opts.Source = update(repo.Source, cli.Source)
-			opts.System = update(repo.System, cli.System)
-			opts.Tag = update(repo.Tag, cli.Tag)
-			opts.UpgradeOnly = update(repo.UpgradeOnly, cli.UpgradeOnly)
-			opts.Verify = update(repo.Verify, cli.Verify)
-			opts.DisableSSL = update(repo.DisableSSL, cli.DisableSSL)
-			break
+func SetProjectOptionsFromConfig(config *Config, opts *Flags, cli CliFlags, projectName string) error {
+	repo, ok := config.Repositories[projectName]
+	if !ok {
+		return nil
+	}
+	opts.All = update(repo.All, cli.All)
+	opts.DLOnly = update(repo.DownloadOnly, cli.DLOnly)
+	opts.ExtractFile = update(repo.File, cli.ExtractFile)
+	opts.Hash = update(repo.ShowHash, cli.Hash)
+	targ, err := home.Expand(update(repo.Target, cli.Output))
+	if err != nil {
+		return err
+	}
+	opts.Output = targ
+	opts.Quiet = update(repo.Quiet, cli.Quiet)
+	opts.Source = update(repo.Source, cli.Source)
+	opts.System = update(repo.System, cli.System)
+	opts.Tag = update(repo.Tag, cli.Tag)
+	opts.UpgradeOnly = update(repo.UpgradeOnly, cli.UpgradeOnly)
+	opts.Verify = update(repo.Verify, cli.Verify)
+	opts.DisableSSL = update(repo.DisableSSL, cli.DisableSSL)
+	bin, err := home.Expand(update(repo.Binary, cli.Binary))
+	if err != nil {
+		return err
+	}
+	opts.Binary = bin
+	if opts.Binary == "" {
+		opts.Binary = opts.Output
+	}
+
+	if cli.Asset == nil && len(repo.AssetFilters) > 0 {
+		// only config asset_filters get {{.OS}}/{{.Arch}} substitution
+		opts.Asset = make([]string, len(repo.AssetFilters))
+		for i, filter := range repo.AssetFilters {
+			opts.Asset[i] = substituteTemplateVars(filter, opts.System)
 		}
+	} else {
+		opts.Asset = update(repo.AssetFilters, cli.Asset)
 	}
 	return nil
 }

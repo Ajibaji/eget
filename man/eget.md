@@ -130,8 +130,9 @@ header: Eget Manual
 :    Show a help message.
 
 # CONFIGURATION
-  Eget can be configured using a TOML file located at `~/.eget.toml`. Alternatively,
-  the configuration file can be located in the same directory as the Eget binary.
+  Eget can be configured using a TOML file located at `~/.eget.toml` (or the
+  path in `EGET_CONFIG`). Alternatively, it can be `eget.toml` in the current
+  working directory, or `eget/eget.toml` in `XDG_CONFIG_HOME` (`LOCALAPPDATA` on Windows).
 
   Both global settings can be configured, as well as setting on a per-repository basis.
 

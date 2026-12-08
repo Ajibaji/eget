@@ -58,99 +58,55 @@ type Chooser interface {
 	Choose(name string, dir bool, mode fs.FileMode) (direct bool, possible bool)
 }
 
+func gunzip(r io.Reader) (io.Reader, error)   { return gzip.NewReader(r) }
+func bunzip2(r io.Reader) (io.Reader, error)  { return bzip2.NewReader(r), nil }
+func unxz(r io.Reader) (io.Reader, error)     { return xz.NewReader(bufio.NewReader(r)) }
+func unzstd(r io.Reader) (io.Reader, error)   { return zstd.NewReader(r) }
+func nodecomp(r io.Reader) (io.Reader, error) { return r, nil }
+
+type format struct {
+	suffix     string
+	decompress DecompFn
+}
+
+// checked in order, so ".tar.gz" wins over ".gz"
+var tarFormats = []format{
+	{".tar.gz", gunzip}, {".tgz", gunzip},
+	{".tar.bz2", bunzip2}, {".tbz", bunzip2},
+	{".tar.xz", unxz}, {".txz", unxz},
+	{".tar.zst", unzstd},
+	{".tar", nodecomp},
+}
+
+var compressedFormats = []format{
+	{".gz", gunzip}, {".bz2", bunzip2}, {".xz", unxz}, {".zst", unzstd},
+}
+
 // NewExtractor constructs an extractor for the given archive file using the
-// given chooser. It will construct extractors for files ending in '.tar.gz',
-// '.tar.bz2', '.tar', '.zip'. After these matches, if the file ends with
-// '.gz', '.bz2' it will be decompressed and copied. Other files will simply
-// be copied without any decompression or extraction.
+// given chooser. Tar archives (optionally compressed) and zip archives are
+// searched with the chooser. A single compressed file is decompressed and
+// copied, and any other file is copied as is. With no tool name, a single
+// file is named after the asset, minus its compression suffix.
 func NewExtractor(filename string, tool string, chooser Chooser) Extractor {
+	for _, f := range tarFormats {
+		if strings.HasSuffix(filename, f.suffix) {
+			return &ArchiveExtractor{File: chooser, Ar: NewTarArchive, Decompress: f.decompress}
+		}
+	}
+	if strings.HasSuffix(filename, ".zip") {
+		return &ArchiveExtractor{File: chooser, Ar: NewZipArchive}
+	}
+	decompress, suffix := DecompFn(nodecomp), ""
+	for _, f := range compressedFormats {
+		if strings.HasSuffix(filename, f.suffix) {
+			decompress, suffix = f.decompress, f.suffix
+			break
+		}
+	}
 	if tool == "" {
-		tool = filename
+		tool = strings.TrimSuffix(filename, suffix)
 	}
-
-	gunzipper := func(r io.Reader) (io.Reader, error) {
-		return gzip.NewReader(r)
-	}
-	b2unzipper := func(r io.Reader) (io.Reader, error) {
-		return bzip2.NewReader(r), nil
-	}
-	xunzipper := func(r io.Reader) (io.Reader, error) {
-		return xz.NewReader(bufio.NewReader(r))
-	}
-	zstdunzipper := func(r io.Reader) (io.Reader, error) {
-		return zstd.NewReader(r)
-	}
-	nounzipper := func(r io.Reader) (io.Reader, error) {
-		return r, nil
-	}
-
-	switch {
-	case strings.HasSuffix(filename, ".tar.gz"), strings.HasSuffix(filename, ".tgz"):
-		return &ArchiveExtractor{
-			File:       chooser,
-			Ar:         NewTarArchive,
-			Decompress: gunzipper,
-		}
-	case strings.HasSuffix(filename, ".tar.bz2"), strings.HasSuffix(filename, ".tbz"):
-		return &ArchiveExtractor{
-			File:       chooser,
-			Ar:         NewTarArchive,
-			Decompress: b2unzipper,
-		}
-	case strings.HasSuffix(filename, ".tar.xz"), strings.HasSuffix(filename, ".txz"):
-		return &ArchiveExtractor{
-			File:       chooser,
-			Ar:         NewTarArchive,
-			Decompress: xunzipper,
-		}
-	case strings.HasSuffix(filename, ".tar.zst"):
-		return &ArchiveExtractor{
-			File:       chooser,
-			Ar:         NewTarArchive,
-			Decompress: zstdunzipper,
-		}
-	case strings.HasSuffix(filename, ".tar"):
-		return &ArchiveExtractor{
-			File:       chooser,
-			Ar:         NewTarArchive,
-			Decompress: nounzipper,
-		}
-	case strings.HasSuffix(filename, ".zip"):
-		return &ArchiveExtractor{
-			Ar:   NewZipArchive,
-			File: chooser,
-		}
-	case strings.HasSuffix(filename, ".gz"):
-		return &SingleFileExtractor{
-			Rename:     tool,
-			Name:       filename,
-			Decompress: gunzipper,
-		}
-	case strings.HasSuffix(filename, ".bz2"):
-		return &SingleFileExtractor{
-			Rename:     tool,
-			Name:       filename,
-			Decompress: b2unzipper,
-		}
-	case strings.HasSuffix(filename, ".xz"):
-		return &SingleFileExtractor{
-			Rename:     tool,
-			Name:       filename,
-			Decompress: xunzipper,
-		}
-	case strings.HasSuffix(filename, ".zst"):
-		return &SingleFileExtractor{
-			Rename:     tool,
-			Name:       filename,
-			Decompress: zstdunzipper,
-		}
-	default:
-		return &SingleFileExtractor{
-			Rename:     tool,
-			Name:       filename,
-			Decompress: nounzipper,
-		}
-	}
+	return &SingleFileExtractor{Rename: tool, Name: filename, Decompress: decompress}
 }
 
 type ArchiveFn func(data []byte, decomp DecompFn) (Archive, error)
@@ -236,12 +192,24 @@ func (a *ArchiveExtractor) Extract(data []byte, multiple bool) (ExtractedFile, [
 							return fmt.Errorf("extract: %w", err)
 						} else if !strings.HasPrefix(subf.Name, f.Name) {
 							continue
-						} else if subf.Dir() {
-							os.MkdirAll(filepath.Join(to, subf.Name[len(f.Name):]), 0755)
+						}
+						dest, err := safeJoin(to, subf.Name[len(f.Name):])
+						if err != nil {
+							return fmt.Errorf("extract: %w", err)
+						}
+						if subf.Dir() {
+							os.MkdirAll(dest, 0755)
 							continue
 						} else if subf.Type == TypeLink || subf.Type == TypeSymlink {
-							newname := filepath.Join(to, subf.Name[len(f.Name):])
+							newname := dest
 							oldname := subf.LinkName
+							if subf.Type == TypeLink {
+								// tar hard link targets are archive paths, not paths relative to the link
+								oldname, err = safeJoin(to, strings.TrimPrefix(subf.LinkName, f.Name))
+								if err != nil {
+									return fmt.Errorf("extract: %w", err)
+								}
+							}
 							links = append(links, link{
 								newname: newname,
 								oldname: oldname,
@@ -254,14 +222,13 @@ func (a *ArchiveExtractor) Extract(data []byte, multiple bool) (ExtractedFile, [
 						if err != nil {
 							return fmt.Errorf("extract: %w", err)
 						}
-						name = filepath.Join(to, subf.Name[len(f.Name):])
-						err = writeFile(fdata, name, subf.Mode)
+						err = writeFile(fdata, dest, subf.Mode)
 						if err != nil {
 							return fmt.Errorf("extract: %w", err)
 						}
 					}
 					for _, l := range links {
-						if err := l.Write(); err != nil && err != os.ErrExist {
+						if err := l.Write(); err != nil {
 							return fmt.Errorf("extract: %w", err)
 						}
 					}
@@ -277,11 +244,9 @@ func (a *ArchiveExtractor) Extract(data []byte, multiple bool) (ExtractedFile, [
 				Dir:         f.Dir(),
 			}
 			if direct && !multiple {
-				return ef, nil, err
+				return ef, nil, nil
 			}
-			if err == nil {
-				candidates = append(candidates, ef)
-			}
+			candidates = append(candidates, ef)
 		}
 	}
 	if len(candidates) == 1 {
@@ -292,12 +257,21 @@ func (a *ArchiveExtractor) Extract(data []byte, multiple bool) (ExtractedFile, [
 	return ExtractedFile{}, candidates, fmt.Errorf("%d candidates for target %v found", len(candidates), a.File)
 }
 
+// safeJoin joins an archive entry path onto dir, rejecting paths that escape dir.
+func safeJoin(dir, rel string) (string, error) {
+	c := filepath.Clean(filepath.FromSlash(rel))
+	if c == ".." || strings.HasPrefix(c, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("unsafe path in archive: %s", rel)
+	}
+	return filepath.Join(dir, c), nil
+}
+
 // SingleFileExtractor extracts files called 'Name' after decompressing the
 // file with 'Decompress'.
 type SingleFileExtractor struct {
 	Rename     string
 	Name       string
-	Decompress func(r io.Reader) (io.Reader, error)
+	Decompress DecompFn
 }
 
 func (sf *SingleFileExtractor) Extract(data []byte, multiple bool) (ExtractedFile, []ExtractedFile, error) {
@@ -383,19 +357,6 @@ func isExec(file string, mode os.FileMode) bool {
 		strings.HasSuffix(file, ".appimage") ||
 		!strings.Contains(file, ".") ||
 		mode&0111 != 0
-}
-
-// LiteralFileChooser selects files with the name 'File'.
-type LiteralFileChooser struct {
-	File string
-}
-
-func (lf *LiteralFileChooser) Choose(name string, dir bool, mode fs.FileMode) (bool, bool) {
-	return false, filepath.Base(name) == filepath.Base(lf.File) && strings.HasSuffix(name, lf.File)
-}
-
-func (lf *LiteralFileChooser) String() string {
-	return fmt.Sprintf("`%s`", lf.File)
 }
 
 type GlobChooser struct {

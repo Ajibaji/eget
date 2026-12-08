@@ -21,9 +21,9 @@ type GithubRelease struct {
 		DownloadURL string `json:"browser_download_url"`
 	} `json:"assets"`
 
-	Prerelease bool      `json:"prerelease"`
-	Tag        string    `json:"tag_name"`
-	CreatedAt  time.Time `json:"created_at"`
+	Prerelease  bool      `json:"prerelease"`
+	Tag         string    `json:"tag_name"`
+	PublishedAt time.Time `json:"published_at"`
 }
 
 type GithubError struct {
@@ -104,7 +104,7 @@ func (f *GithubAssetFinder) Find() ([]string, error) {
 		return nil, err
 	}
 
-	if release.CreatedAt.Before(f.MinTime) {
+	if release.PublishedAt.Before(f.MinTime) {
 		return nil, ErrNoUpgrade
 	}
 
@@ -126,26 +126,18 @@ func (f *GithubAssetFinder) FindMatch() ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-
-		defer resp.Body.Close()
-
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
 		if resp.StatusCode != http.StatusOK {
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return nil, err
-			}
 			return nil, &GithubError{
 				Status: resp.Status,
 				Code:   resp.StatusCode,
 				Body:   body,
 				Url:    url,
 			}
-		}
-
-		// read and unmarshal the resulting json
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, err
 		}
 
 		var releases []GithubRelease
@@ -158,7 +150,10 @@ func (f *GithubAssetFinder) FindMatch() ([]string, error) {
 			if !f.Prerelease && r.Prerelease {
 				continue
 			}
-			if strings.Contains(r.Tag, tag) && !r.CreatedAt.Before(f.MinTime) {
+			if strings.Contains(r.Tag, tag) {
+				if r.PublishedAt.Before(f.MinTime) {
+					return nil, ErrNoUpgrade
+				}
 				// we have a winner
 				assets := make([]string, 0, len(r.Assets))
 				for _, a := range r.Assets {
@@ -183,12 +178,21 @@ func (f *GithubAssetFinder) getLatestTag() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("pre-release finder: %w", err)
 	}
+	defer resp.Body.Close()
 
 	var releases []GithubRelease
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("pre-release finder: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", &GithubError{
+			Status: resp.Status,
+			Code:   resp.StatusCode,
+			Body:   body,
+			Url:    url,
+		}
 	}
 	err = json.Unmarshal(body, &releases)
 	if err != nil {
