@@ -9,20 +9,30 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jessevdk/go-flags"
-	pb "github.com/schollz/progressbar/v3"
 )
 
+// onFatal, if set, runs before fatal prints its error, e.g. to clear the
+// progress display.
+var onFatal func()
+
+// warnOut receives warnings; it is redirected while a progress display is
+// drawn so that warnings do not garble it.
+var warnOut io.Writer = os.Stderr
+
 func fatal(a ...interface{}) {
+	if onFatal != nil {
+		onFatal()
+	}
 	fmt.Fprintln(os.Stderr, a...)
 	os.Exit(1)
 }
@@ -257,32 +267,51 @@ func writeFile(data []byte, rename string, mode fs.FileMode) error {
 	return err
 }
 
-// Would really like generics to implement this...
-// Make the user select one of the choices and return the index of the
-// selection.
-func userSelect(choices []interface{}) int {
-	for i, c := range choices {
-		fmt.Fprintf(os.Stderr, "(%d) %v\n", i+1, c)
+// tildePath abbreviates the home directory in p to ~ for display.
+func tildePath(p string) string {
+	h, err := os.UserHomeDir()
+	if err != nil || h == "" {
+		return p
 	}
-	for {
-		fmt.Fprint(os.Stderr, "Enter selection number: ")
-		line, err := stdin.ReadString('\n')
-		if line == "" && err != nil {
-			fatal("Error reading selection")
-		}
-		choice, err := strconv.Atoi(strings.TrimSpace(line))
-		if err == nil && (choice <= 0 || choice > len(choices)) {
-			err = fmt.Errorf("%d is out of bounds", choice)
-		}
-		if err == nil {
-			return choice
-		}
-		fmt.Fprintf(os.Stderr, "Invalid selection: %v\n", err)
+	if p == h {
+		return "~"
 	}
+	if strings.HasPrefix(p, h+string(os.PathSeparator)) {
+		return "~" + p[len(h):]
+	}
+	return p
+}
+
+// ui is the progress display of a standalone install (nil in child mode).
+var ui *Progress
+
+// userSelect asks the user to pick one of choices and returns its 1-based
+// index. In child mode the question is forwarded to the parent eget.
+func userSelect(prompt string, choices []string) int {
+	if childMode() {
+		(&childReporter{w: os.Stderr}).emit(event{E: "select", V: prompt, Choices: choices})
+		line, err := stdinReader.ReadString('\n')
+		choice, aerr := strconv.Atoi(strings.TrimSpace(line))
+		if (line == "" && err != nil) || aerr != nil || choice <= 0 || choice > len(choices) {
+			fatal("error reading selection")
+		}
+		return choice
+	}
+
+	if ui != nil {
+		ui.Pause()
+		defer ui.Resume()
+	}
+	fmt.Fprintf(os.Stderr, "%s\n", prompt)
+	choice, err := askChoice(os.Stderr, stdinReader, choices)
+	if err != nil {
+		fatal(err)
+	}
+	return choice
 }
 
 // shared so a second prompt in the same run sees input the first one buffered
-var stdin = bufio.NewReader(os.Stdin)
+var stdinReader = bufio.NewReader(os.Stdin)
 
 func bintime(bin string, to string) (t time.Time) {
 	file := ""
@@ -312,33 +341,34 @@ func bintime(bin string, to string) (t time.Time) {
 	return fi.ModTime()
 }
 
-func downloadConfigRepositories(config *Config) error {
-	errorList := []error{}
-
-	binary, err := os.Executable()
-
-	if err != nil {
-		binary = os.Args[0]
-	}
-
+// downloadConfigRepositories installs every repository in the config file,
+// up to jobs at a time, each in a child eget process.
+func downloadConfigRepositories(config *Config, jobs int) error {
+	names := make([]string, 0, len(config.Repositories))
 	for name := range config.Repositories {
-		// one at a time, so interactive prompts don't share stdin. The child
-		// gets our flags too; the env var stops it from running -D again.
-		cmd := exec.Command(binary, append(os.Args[1:], name)...)
-		cmd.Env = append(os.Environ(), "EGET_DOWNLOAD_ALL_CHILD=1")
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		names = append(names, name)
+	}
+	sort.Strings(names)
 
-		if err := cmd.Run(); err != nil {
-			errorList = append(errorList, fmt.Errorf("%s: %w", name, err))
+	p := NewProgress(os.Stderr, opts.Quiet)
+	p.Verbs = [3]string{"installed", "up to date", "failed"}
+	tasks := make([]*Task, len(names))
+	for i, name := range names {
+		tasks[i] = p.Add(name)
+	}
+	p.Start()
+	runPool(jobs, len(names), func(i int) {
+		// the child gets our flags too; the env var stops it from running -D again
+		res, err := runChild(p, tasks[i], append(os.Args[1:], names[i]), "EGET_DOWNLOAD_ALL_CHILD=1")
+		if err == nil {
+			res.finish(tasks[i])
 		}
-	}
+	})
+	p.Stop()
 
-	if len(errorList) > 0 {
-		return fmt.Errorf("one or more errors occurred while downloading: %v", errorList)
+	if n := p.Failed(); n > 0 {
+		return fmt.Errorf("%d of %d repositories failed", n, len(names))
 	}
-
 	return nil
 }
 
@@ -393,12 +423,9 @@ func main() {
 	}
 
 	if cli.UpgradeAll {
-		results, err := upgradeAllPackages(cli.DryRun, cli.Interactive)
-		if err != nil {
+		if err := upgradeAllPackages(cli.DryRun, cli.Interactive, opts.Jobs); err != nil {
 			fatal(err)
 		}
-
-		displayUpgradeResults(results, cli.DryRun)
 		os.Exit(0)
 	}
 
@@ -414,7 +441,7 @@ func main() {
 	}
 
 	if cli.DownloadAll && os.Getenv("EGET_DOWNLOAD_ALL_CHILD") == "" {
-		err = downloadConfigRepositories(config)
+		err = downloadConfigRepositories(config, opts.Jobs)
 
 		if err != nil {
 			fatal(err)
@@ -440,17 +467,36 @@ func main() {
 		os.Exit(0)
 	}
 
-	// when --quiet is passed, send non-essential output to io.Discard
-	var output io.Writer = os.Stderr
-	if opts.Quiet {
-		output = io.Discard
+	// Progress goes to the parent eget in child mode, or to a display of our
+	// own. Informational output (output) and warnings (warnOut) are printed
+	// above the display; --quiet discards informational output.
+	var rep reporter
+	var output io.Writer = io.Discard
+	if childMode() {
+		rep = &childReporter{w: os.Stderr}
+	} else {
+		ui = NewProgress(os.Stderr, opts.Quiet)
+		rep = ui.Add(target)
+		ui.Start()
+		onFatal = ui.Abort
+		warnOut = ui.LogWriter()
+		if !opts.Quiet {
+			output = warnOut
+		}
+	}
+	finish := func() {
+		if ui != nil {
+			ui.Stop()
+		}
 	}
 
+	rep.Phase("resolving")
 	finder, tool := getFinder(target, &opts)
 	assets, err := finder.Find()
 	if err != nil {
 		if errors.Is(err, ErrNoUpgrade) {
-			fmt.Fprintf(output, "%s: %v\n", target, err)
+			rep.Skip(err.Error())
+			finish()
 			os.Exit(0)
 		}
 		fatal(err)
@@ -465,8 +511,7 @@ func main() {
 	url, candidates, err := detector.Detect(assets)
 	if len(candidates) != 0 && err != nil {
 		// if multiple candidates are returned, the user must select manually which one to download
-		fmt.Fprintf(os.Stderr, "%v: please select manually\n", err)
-		choices := make([]interface{}, len(candidates))
+		choices := make([]string, len(candidates))
 		for i := range candidates {
 			choices[i] = path.Base(candidates[i])
 		}
@@ -479,14 +524,14 @@ func main() {
 				for i, cand := range candidates {
 					if path.Base(cand) == previousAsset {
 						choice = i + 1
-						fmt.Fprintf(os.Stderr, "\033[33mUsing previous selection '%s' as fallback\033[0m\n", choices[i])
+						fmt.Fprintf(warnOut, "\033[33mUsing previous selection '%s' as fallback\033[0m\n", choices[i])
 						break
 					}
 				}
 			}
 		}
 		if choice == 0 {
-			choice = userSelect(choices)
+			choice = userSelect(fmt.Sprintf("%v: please select manually", err), choices)
 		}
 		url = candidates[choice-1]
 	} else if len(candidates) == 0 && err != nil {
@@ -501,7 +546,7 @@ func main() {
 				}
 				fallbackURL := replaceTagInURL(entry.URL, currentTag)
 				url = fallbackURL
-				fmt.Fprintf(os.Stderr, "\033[33mWarning: no assets matched current filters, using fallback asset '%s' from previous installation\033[0m\n", path.Base(fallbackURL))
+				fmt.Fprintf(warnOut, "\033[33mWarning: no assets matched current filters, using fallback asset '%s' from previous installation\033[0m\n", path.Base(fallbackURL))
 				err = nil
 			} else {
 				fatal(err)
@@ -516,39 +561,16 @@ func main() {
 	// print the URL
 	fmt.Fprintf(output, "%s\n", url)
 
-	// download with progress bar
+	rep.Phase("downloading")
 	buf := &bytes.Buffer{}
-	err = Download(url, buf, func(size int64) *pb.ProgressBar {
-		var pbout io.Writer = os.Stderr
-		if opts.Quiet {
-			pbout = io.Discard
-		}
-		return pb.NewOptions64(size,
-			pb.OptionSetWriter(pbout),
-			pb.OptionShowBytes(true),
-			pb.OptionSetWidth(10),
-			pb.OptionThrottle(65*time.Millisecond),
-			pb.OptionShowCount(),
-			pb.OptionSpinnerType(14),
-			pb.OptionFullWidth(),
-			pb.OptionSetDescription("Downloading"),
-			pb.OptionOnCompletion(func() {
-				fmt.Fprint(pbout, "\n")
-			}),
-			pb.OptionSetTheme(pb.Theme{
-				Saucer:        "=",
-				SaucerHead:    ">",
-				SaucerPadding: " ",
-				BarStart:      "[",
-				BarEnd:        "]",
-			}))
-	})
+	err = Download(url, buf, rep)
 	if err != nil {
 		fatal(fmt.Sprintf("%s (URL: %s)", err, url))
 	}
 
 	body := buf.Bytes()
 
+	rep.Phase("verifying")
 	sumAsset := checksumAsset(url, assets)
 	verifier, err := getVerifier(sumAsset, &opts)
 	if err != nil {
@@ -569,16 +591,16 @@ func main() {
 	}
 
 	// get extraction candidates
+	rep.Phase("extracting")
 	bin, bins, err := extractor.Extract(body, opts.All)
 	if len(bins) != 0 && err != nil && !opts.All {
 		// if there are multiple candidates, have the user select manually
-		fmt.Fprintf(os.Stderr, "%v: please select manually\n", err)
-		choices := make([]interface{}, len(bins)+1)
+		choices := make([]string, len(bins)+1)
 		for i := range bins {
-			choices[i] = bins[i]
+			choices[i] = bins[i].String()
 		}
 		choices[len(bins)] = "all"
-		choice := userSelect(choices)
+		choice := userSelect(fmt.Sprintf("%v: please select manually", err), choices)
 		if choice == len(bins)+1 {
 			opts.All = true
 		} else {
@@ -592,7 +614,7 @@ func main() {
 	}
 
 	extractedFiles := make([]string, 0, len(bins))
-	var createdDirs []string
+	var createdDirs, notes []string
 
 	extract := func(bin ExtractedFile) string {
 		mode := bin.Mode()
@@ -631,7 +653,9 @@ func main() {
 			fatal(err)
 		}
 
-		fmt.Fprintf(output, "Extracted `%s` to `%s`\n", bin.ArchiveName, out)
+		if out != "-" {
+			notes = append(notes, fmt.Sprintf("%s → %s", bin.ArchiveName, out))
+		}
 		return out
 	}
 
@@ -654,7 +678,20 @@ func main() {
 		err = recordInstallation(target, url, tool, opts, extractedFiles, createdDirs)
 		if err != nil {
 			// Log warning but don't fail the installation
-			fmt.Fprintf(os.Stderr, "Warning: failed to record installation: %v\n", err)
+			fmt.Fprintf(warnOut, "Warning: failed to record installation: %v\n", err)
 		}
 	}
+
+	switch {
+	case len(extractedFiles) == 1:
+		rep.Done("→ " + tildePath(extractedFiles[0]))
+	case len(extractedFiles) > 1:
+		for _, n := range notes {
+			rep.Note(n)
+		}
+		rep.Done(fmt.Sprintf("%d files extracted", len(extractedFiles)))
+	default:
+		rep.Done("written to stdout")
+	}
+	finish()
 }

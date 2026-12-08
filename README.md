@@ -142,25 +142,40 @@ Usage:
   eget [OPTIONS] TARGET
 
 Application Options:
-  -t, --tag=           tagged release to use instead of latest
-      --pre-release    include pre-releases when fetching the latest version
-      --source         download the source code for the target repo instead of a release
-      --to=            move to given location after extracting
-  -s, --system=        target system to download for (use "all" for all choices)
-  -f, --file=          glob to select files for extraction
-      --all            extract all candidate files
-  -q, --quiet          only print essential output
-  -d, --download-only  stop after downloading the asset (no extraction)
-      --upgrade-only   only download if release is more recent than current version
-  -a, --asset=         download a specific asset containing the given string; can be specified multiple times for additional filtering; use ^ for anti-match
-      --sha256         show the SHA-256 hash of the downloaded asset
-      --verify-sha256= verify the downloaded asset checksum against the one provided
-      --rate           show GitHub API rate limiting information
-  -r, --remove         remove an installed package and all of its files, or the given file from $EGET_BIN or the current directory
-  -v, --version        show version information
-  -h, --help           show this help message
-  -D, --download-all   download all projects defined in the config file
-  -k, --disable-ssl    disable SSL verification for download
+  -t, --tag=            tagged release to use instead of latest
+      --pre-release     include pre-releases when fetching the latest version
+      --source          download the source code for the target repo instead of
+                        a release
+      --to=             move to given location after extracting
+  -s, --system=         target system to download for (use "all" for all
+                        choices)
+  -f, --file=           glob to select files for extraction
+      --all             extract all candidate files
+  -q, --quiet           only print essential output
+  -d, --download-only   stop after downloading the asset (no extraction)
+      --upgrade-only    only download if release is more recent than current
+                        version
+  -a, --asset=          download a specific asset containing the given string;
+                        can be specified multiple times for additional
+                        filtering; use ^ for anti-match
+      --sha256          show the SHA-256 hash of the downloaded asset
+      --verify-sha256=  verify the downloaded asset checksum against the one
+                        provided
+      --rate            show GitHub API rate limiting information
+      --list-installed  list all installed packages
+      --upgrade-all     upgrade all installed packages that have newer versions
+      --dry-run         show what would be done without making changes (with
+                        --upgrade-all or --remove)
+      --interactive     interactively select packages to upgrade
+  -r, --remove          remove an installed package and all of its files, or
+                        the given file from $EGET_BIN or the current directory
+  -v, --version         show version information
+  -h, --help            show this help message
+  -D, --download-all    download all projects defined in the config file
+  -k, --disable-ssl     disable SSL verification for download requests
+  -b, --binary=         target binary to reference when updating
+  -j, --jobs=           number of packages to process in parallel with
+                        --download-all and --upgrade-all (default: 4)
 ```
 
 # Configuration
@@ -223,6 +238,7 @@ When running `eget junegunn/fzf --system darwin/arm64`, it will match assets con
 | `system`          | `--system`        | The target system to download for.                                            | `all`   |
 | `target`          | `--to`            | The directory to move the downloaded file to after extraction.                | `.`     |
 | `upgrade_only`    | `--upgrade-only`  | Whether to only download if release is more recent than current version.      | `false` |
+| `jobs`            | `--jobs`          | How many packages `--download-all` and `--upgrade-all` process in parallel.   | `4`     |
 
 ## Available settings - repository sections
 

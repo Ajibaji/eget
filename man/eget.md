@@ -91,7 +91,11 @@ header: Eget Manual
 
   `--download-all`
 
-:   Download all projects defined in the configuration file.
+:   Download all projects defined in the configuration file. Projects are downloaded in parallel (see `--jobs`), with a live progress display when stderr is a terminal. Questions such as which asset to download are asked one at a time.
+
+  `-j, --jobs=`
+
+:   The number of packages that `--download-all` and `--upgrade-all` process in parallel (default 4, or `jobs` in the global section of the configuration file). Large files are also downloaded in up to 4 parallel segments when the server supports it, and stalled connections are resumed.
 
    --upgrade-only
 

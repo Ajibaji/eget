@@ -23,6 +23,7 @@ type ConfigGlobal struct {
 	System       string `toml:"system"`
 	Target       string `toml:"target"`
 	UpgradeOnly  bool   `toml:"upgrade_only"`
+	Jobs         int    `toml:"jobs"`
 }
 
 type ConfigRepository struct {
@@ -212,6 +213,10 @@ func SetGlobalOptionsFromConfig(config *Config, opts *Flags, cli CliFlags) error
 	opts.Verify = update("", cli.Verify)
 	opts.Remove = update(false, cli.Remove)
 	opts.DisableSSL = update(false, cli.DisableSSL)
+	opts.Jobs = update(config.Global.Jobs, cli.Jobs)
+	if opts.Jobs <= 0 {
+		opts.Jobs = 4
+	}
 	bin, err := home.Expand(update("", cli.Binary))
 	if err != nil {
 		return err

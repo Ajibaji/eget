@@ -17,6 +17,7 @@ type Flags struct {
 	Remove      bool
 	DisableSSL  bool
 	Binary      string
+	Jobs        int
 }
 
 type CliFlags struct {
@@ -44,4 +45,5 @@ type CliFlags struct {
 	DownloadAll   bool      `short:"D" long:"download-all" description:"download all projects defined in the config file"`
 	DisableSSL    *bool     `short:"k" long:"disable-ssl" description:"disable SSL verification for download requests"`
 	Binary        *string   `short:"b" long:"binary" description:"target binary to reference when updating"`
+	Jobs          *int      `short:"j" long:"jobs" description:"number of packages to process in parallel with --download-all and --upgrade-all (default: 4)"`
 }

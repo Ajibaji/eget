@@ -6,9 +6,9 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -40,14 +40,6 @@ type InstalledConfig struct {
 type UpgradeCandidate struct {
 	Repo  string
 	Entry InstalledEntry
-}
-
-type UpgradeResult struct {
-	Repo    string
-	Current string
-	Latest  string
-	Action  string // "upgrade", "skip", "error"
-	Error   string
 }
 
 // getInstalledConfigPath returns the path to the installed packages config file
@@ -103,18 +95,72 @@ func saveInstalledConfig(config *InstalledConfig) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	file, err := os.Create(configPath)
+	// write a temp file and rename it into place, so concurrent readers never
+	// see a partially written file
+	file, err := os.CreateTemp(dir, ".installed-*.toml")
 	if err != nil {
 		return fmt.Errorf("failed to create config file: %w", err)
 	}
-	defer file.Close()
+	defer os.Remove(file.Name())
 
-	encoder := toml.NewEncoder(file)
-	if err := encoder.Encode(config); err != nil {
+	if err := toml.NewEncoder(file).Encode(config); err != nil {
+		file.Close()
 		return fmt.Errorf("failed to encode config: %w", err)
 	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), configPath)
+}
 
-	return nil
+// updateInstalled loads the installed packages config, applies fn and saves
+// the result, holding a lock so concurrent eget processes (e.g. parallel
+// installs) don't overwrite each other's changes.
+func updateInstalled(fn func(config *InstalledConfig) error) error {
+	unlock, err := lockInstalled()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	config, err := loadInstalledConfig()
+	if err != nil {
+		return err
+	}
+	if err := fn(config); err != nil {
+		return err
+	}
+	return saveInstalledConfig(config)
+}
+
+// lockInstalled takes an exclusive lock on the installed packages config by
+// creating a lock file next to it. A lock older than staleLock is assumed to
+// have been left behind by a process that died, and is broken.
+func lockInstalled() (unlock func(), err error) {
+	const staleLock = 30 * time.Second
+	path := getInstalledConfigPath() + ".lock"
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(time.Minute)
+	for {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			f.Close()
+			return func() { os.Remove(path) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > staleLock {
+			os.Remove(path)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for lock %s", path)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // normalizeRepoName converts various target formats to a consistent repo key
@@ -190,103 +236,80 @@ func extractOptionsMap(opts Flags) map[string]interface{} {
 	return options
 }
 
-// getReleaseInfo fetches tag and release date from GitHub API
-func getReleaseInfo(repo, url string) (string, time.Time, error) {
-	// Extract repo from URL if it's a GitHub URL
-	var apiURL string
-	if strings.Contains(url, "github.com/") && strings.Contains(url, "/releases/download/") {
-		// Parse GitHub release URL to get repo and tag
-		parts := strings.Split(url, "github.com/")
-		if len(parts) < 2 {
-			return "", time.Time{}, fmt.Errorf("invalid GitHub URL")
-		}
-		pathParts := strings.Split(parts[1], "/")
-		if len(pathParts) < 4 {
-			return "", time.Time{}, fmt.Errorf("invalid GitHub release URL")
-		}
-		repoName := pathParts[0] + "/" + pathParts[1]
-		tag := pathParts[3] // tag is in position 3 for /releases/download/tag/asset
+// parseReleaseURL extracts the repository and tag from a GitHub release
+// asset URL such as https://github.com/user/repo/releases/download/TAG/asset.
+func parseReleaseURL(url string) (repo, tag string, ok bool) {
+	_, rest, found := strings.Cut(url, "github.com/")
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) < 6 || parts[2] != "releases" || parts[3] != "download" {
+		return "", "", false
+	}
+	return parts[0] + "/" + parts[1], parts[4], true
+}
 
-		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repoName, tag)
-	} else if strings.Contains(repo, "/") {
-		// For direct repo names, we need to find which tag was used
-		// This is more complex, so for now we'll leave it empty
-		return "", time.Time{}, nil
-	} else {
+// getReleaseInfo returns the tag and release date of the release that url
+// belongs to. The tag is taken from the URL even if the date can't be fetched.
+func getReleaseInfo(repo, url string) (string, time.Time, error) {
+	repoName, tag, ok := parseReleaseURL(url)
+	if !ok {
 		return "", time.Time{}, nil
 	}
 
-	// Make API request
-	resp, err := http.Get(apiURL)
+	resp, err := Get(fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repoName, tag))
 	if err != nil {
-		return "", time.Time{}, err
+		return tag, time.Time{}, err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, nil // Don't fail if we can't get release info
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", time.Time{}, err
+		return tag, time.Time{}, nil // Don't fail if we can't get release info
 	}
 
 	var release struct {
-		TagName   string    `json:"tag_name"`
-		CreatedAt time.Time `json:"created_at"`
+		TagName     string    `json:"tag_name"`
+		PublishedAt time.Time `json:"published_at"`
 	}
-
-	err = json.Unmarshal(body, &release)
-	if err != nil {
-		return "", time.Time{}, err
+	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+		return tag, time.Time{}, err
 	}
-
-	return release.TagName, release.CreatedAt, nil
+	// published_at, as used by GithubAssetFinder when checking for upgrades
+	return release.TagName, release.PublishedAt, nil
 }
 
 // recordInstallation records a successful installation. Files and directories
 // from a previous installation of the same package that are still on disk are
 // kept, so --remove also cleans up anything left behind by older versions.
 func recordInstallation(target, url, tool string, opts Flags, extractedFiles, createdDirs []string) error {
-	config, err := loadInstalledConfig()
-	if err != nil {
-		return err
-	}
-
 	repoKey := normalizeRepoName(target)
-
-	files := absPaths(extractedFiles)
-	dirs := absPaths(createdDirs)
-	if prev, ok := config.Installed[repoKey]; ok {
-		files = mergeExisting(files, prev.ExtractedFiles, true)
-		dirs = mergeExisting(dirs, prev.CreatedDirs, true)
-	}
 
 	// Try to get release information
 	tag, releaseDate, _ := getReleaseInfo(repoKey, url)
 
-	entry := InstalledEntry{
-		Repo:           repoKey,
-		Target:         target,
-		InstalledAt:    time.Now(),
-		URL:            url,
-		Asset:          filepath.Base(url),
-		Tool:           tool,
-		ExtractedFiles: files,
-		CreatedDirs:    dirs,
-		Options:        extractOptionsMap(opts),
-		Tag:            tag,
-		ReleaseDate:    releaseDate,
-	}
+	return updateInstalled(func(config *InstalledConfig) error {
+		files := absPaths(extractedFiles)
+		dirs := absPaths(createdDirs)
+		if prev, ok := config.Installed[repoKey]; ok {
+			files = mergeExisting(files, prev.ExtractedFiles, true)
+			dirs = mergeExisting(dirs, prev.CreatedDirs, true)
+		}
 
-	// Store entry
-	if config.Installed == nil {
-		config.Installed = make(map[string]InstalledEntry)
-	}
-	config.Installed[repoKey] = entry
-
-	return saveInstalledConfig(config)
+		config.Installed[repoKey] = InstalledEntry{
+			Repo:           repoKey,
+			Target:         target,
+			InstalledAt:    time.Now(),
+			URL:            url,
+			Asset:          filepath.Base(url),
+			Tool:           tool,
+			ExtractedFiles: files,
+			CreatedDirs:    dirs,
+			Options:        extractOptionsMap(opts),
+			Tag:            tag,
+			ReleaseDate:    releaseDate,
+		}
+		return nil
+	})
 }
 
 // absPaths returns the absolute form of each path, without duplicates.
@@ -360,42 +383,36 @@ func listInstalled() error {
 
 // checkForUpgrade checks if a package has a newer version available
 func checkForUpgrade(entry InstalledEntry) (bool, string, error) {
-	// For GitHub repos, check if there's a newer release
 	if !strings.Contains(entry.Repo, "/") {
 		return false, "", fmt.Errorf("non-GitHub repos not supported for upgrade checks")
 	}
 
-	// Create a GithubAssetFinder to check for newer releases
-	finder := &GithubAssetFinder{
-		Repo:       entry.Repo,
-		Tag:        "latest",
-		Prerelease: false, // Only check stable releases
-		MinTime:    entry.ReleaseDate,
-	}
-
-	// If we find assets, it means there's a newer release
-	_, err := finder.Find()
-	if err == ErrNoUpgrade {
-		// No upgrade available
-		return false, entry.Tag, nil
-	} else if err != nil {
-		return false, "", err
-	}
-
-	// There are assets, so there's an upgrade available
-	// Get the latest tag
 	latestTag, err := getLatestTag(entry.Repo)
 	if err != nil {
 		return false, "", err
 	}
+	if entry.Tag != "" {
+		return latestTag != entry.Tag, latestTag, nil
+	}
 
+	// no recorded tag (older records): compare release dates instead
+	finder := &GithubAssetFinder{
+		Repo:    entry.Repo,
+		Tag:     "latest",
+		MinTime: entry.ReleaseDate,
+	}
+	if _, err := finder.Find(); err == ErrNoUpgrade {
+		return false, latestTag, nil
+	} else if err != nil {
+		return false, "", err
+	}
 	return true, latestTag, nil
 }
 
 // getLatestTag gets the latest stable release tag for a repo
 func getLatestTag(repo string) (string, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
-	resp, err := http.Get(url)
+	resp, err := Get(url)
 	if err != nil {
 		return "", err
 	}
@@ -428,12 +445,9 @@ func getLatestTag(repo string) (string, error) {
 	return release.TagName, nil
 }
 
-// performUpgrade performs an upgrade for a single package
-func performUpgrade(entry InstalledEntry, newTag string) error {
-	// This is complex - we need to recreate the installation process
-	// For now, we'll use a simplified approach by calling eget recursively
-	// In a full implementation, this would parse the stored options and recreate the installation
-
+// upgradeArgs returns the eget arguments that reinstall entry at newTag with
+// the options it was installed with.
+func upgradeArgs(entry InstalledEntry, newTag string) []string {
 	// Extract options back to command line args
 	args := []string{entry.Target}
 
@@ -501,98 +515,97 @@ func performUpgrade(entry InstalledEntry, newTag string) error {
 		args = append(args, "--upgrade-only")
 	}
 
-	// Get the path to eget binary
-	egetPath, err := os.Executable()
-	if err != nil {
-		return err
-	}
-
-	// Run eget with the constructed arguments
-	cmd := exec.Command(egetPath, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Stdin = os.Stdin
-
-	return cmd.Run()
+	return args
 }
 
 // updateInstalledRecord updates the installed record after successful upgrade
 func updateInstalledRecord(repo, newTag string) error {
+	return updateInstalled(func(config *InstalledConfig) error {
+		entry, exists := config.Installed[repo]
+		if !exists {
+			return fmt.Errorf("package %s not found in installed records", repo)
+		}
+		entry.Tag = newTag
+		entry.InstalledAt = time.Now()
+		config.Installed[repo] = entry
+		return nil
+	})
+}
+
+// upgradeAllPackages checks all installed packages for newer releases and
+// upgrades them, up to jobs packages at a time.
+func upgradeAllPackages(dryRun, interactive bool, jobs int) error {
 	config, err := loadInstalledConfig()
 	if err != nil {
 		return err
 	}
 
-	if entry, exists := config.Installed[repo]; exists {
-		entry.Tag = newTag
-		entry.InstalledAt = time.Now()
-		// Note: We could fetch the new release date here, but for simplicity
-		// we'll leave it as-is since the upgrade succeeded
-		config.Installed[repo] = entry
-
-		return saveInstalledConfig(config)
-	}
-
-	return fmt.Errorf("package %s not found in installed records", repo)
-}
-
-// upgradeAllPackages checks and upgrades all installed packages
-func upgradeAllPackages(dryRun, interactive bool) ([]UpgradeResult, error) {
-	config, err := loadInstalledConfig()
-	if err != nil {
-		return nil, err
-	}
-
-	// Convert installed entries to candidates
 	candidates := make([]UpgradeCandidate, 0, len(config.Installed))
 	for repo, entry := range config.Installed {
-		candidates = append(candidates, UpgradeCandidate{
-			Repo:  repo,
-			Entry: entry,
-		})
+		candidates = append(candidates, UpgradeCandidate{Repo: repo, Entry: entry})
 	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Repo < candidates[j].Repo })
 
 	// If interactive mode, let user select which packages to check
 	if interactive && len(candidates) > 0 {
 		candidates = selectPackagesInteractively(candidates)
 	}
-
-	results := make([]UpgradeResult, 0, len(candidates))
-
-	for _, candidate := range candidates {
-		result := UpgradeResult{Repo: candidate.Repo, Current: candidate.Entry.Tag}
-
-		needsUpgrade, latestTag, err := checkForUpgrade(candidate.Entry)
-		if err != nil {
-			result.Action = "error"
-			result.Error = err.Error()
-		} else if !needsUpgrade {
-			result.Action = "skip"
-			result.Latest = latestTag
-		} else {
-			result.Action = "upgrade"
-			result.Latest = latestTag
-
-			if !dryRun {
-				err := performUpgrade(candidate.Entry, latestTag)
-				if err != nil {
-					result.Action = "error"
-					result.Error = err.Error()
-				} else {
-					// Update the installed record
-					updateErr := updateInstalledRecord(candidate.Repo, latestTag)
-					if updateErr != nil {
-						// Log but don't fail the upgrade
-						result.Error = fmt.Sprintf("upgrade succeeded but record update failed: %v", updateErr)
-					}
-				}
-			}
-		}
-
-		results = append(results, result)
+	if len(candidates) == 0 {
+		fmt.Println("No packages to upgrade.")
+		return nil
 	}
 
-	return results, nil
+	p := NewProgress(os.Stderr, false)
+	p.Verbs = [3]string{"upgraded", "up to date", "failed"}
+	if dryRun {
+		p.Verbs[0] = "to upgrade"
+	}
+	tasks := make([]*Task, len(candidates))
+	for i, c := range candidates {
+		tasks[i] = p.Add(c.Repo)
+	}
+
+	p.Start()
+	runPool(jobs, len(candidates), func(i int) {
+		c, t := candidates[i], tasks[i]
+		current := c.Entry.Tag
+		if current == "" {
+			current = "unknown"
+		}
+
+		t.Phase("checking")
+		needsUpgrade, latestTag, err := checkForUpgrade(c.Entry)
+		switch {
+		case err != nil:
+			t.Fail(err)
+			return
+		case !needsUpgrade:
+			t.Skip("up to date (" + current + ")")
+			return
+		case dryRun:
+			t.Done(current + " → " + latestTag)
+			return
+		}
+
+		res, err := runChild(p, t, upgradeArgs(c.Entry, latestTag))
+		if err != nil {
+			return
+		}
+		if res.skipped {
+			t.Skip(res.msg)
+			return
+		}
+		if err := updateInstalledRecord(c.Repo, latestTag); err != nil {
+			t.Note("upgrade succeeded but record update failed: " + err.Error())
+		}
+		t.Done(current + " → " + latestTag)
+	})
+	p.Stop()
+
+	if n := p.Failed(); n > 0 {
+		return fmt.Errorf("%d of %d packages failed to upgrade", n, len(candidates))
+	}
+	return nil
 }
 
 // Bubbletea model for interactive package selection
@@ -857,39 +870,4 @@ func isInteractiveTerminal() bool {
 		return false
 	}
 	return (fileInfo.Mode() & os.ModeCharDevice) != 0
-}
-
-// displayUpgradeResults shows the results of the upgrade-all operation
-func displayUpgradeResults(results []UpgradeResult, dryRun bool) {
-	if dryRun {
-		fmt.Println("Dry run - the following packages would be upgraded:")
-	} else {
-		fmt.Println("Upgrade results:")
-	}
-	fmt.Println()
-
-	upgraded := 0
-	skipped := 0
-	errors := 0
-
-	for _, result := range results {
-		switch result.Action {
-		case "upgrade":
-			if dryRun {
-				fmt.Printf("✓ %s: %s → %s (would upgrade)\n", result.Repo, result.Current, result.Latest)
-			} else {
-				fmt.Printf("✓ %s: %s → %s (upgraded)\n", result.Repo, result.Current, result.Latest)
-			}
-			upgraded++
-		case "skip":
-			fmt.Printf("• %s: %s (up to date)\n", result.Repo, result.Current)
-			skipped++
-		case "error":
-			fmt.Printf("✗ %s: %s\n", result.Repo, result.Error)
-			errors++
-		}
-	}
-
-	fmt.Println()
-	fmt.Printf("Summary: %d upgraded, %d skipped, %d errors\n", upgraded, skipped, errors)
 }

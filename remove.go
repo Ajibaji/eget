@@ -184,6 +184,13 @@ func removeEntryFiles(e InstalledEntry, dryRun bool, out io.Writer) []string {
 // files removed along with their tracking entry; untracked targets fall back
 // to deleting target from $EGET_BIN (or the current directory).
 func removeTarget(target string, dryRun bool, out io.Writer) error {
+	if !dryRun {
+		unlock, err := lockInstalled()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	cfg, err := loadInstalledConfig()
 	if err != nil {
 		return err

@@ -305,3 +305,15 @@ func TestRemoveIgnoresBundledDataFiles(t *testing.T) {
 		t.Error("bundle removed")
 	}
 }
+
+func TestParseReleaseURL(t *testing.T) {
+	repo, tag, ok := parseReleaseURL("https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-aarch64-apple-darwin.tar.gz")
+	if !ok || repo != "sharkdp/bat" || tag != "v0.27.0" {
+		t.Errorf("got %q %q %v", repo, tag, ok)
+	}
+	for _, u := range []string{"https://example.com/x.tar.gz", "https://github.com/a/b/archive/v1.tar.gz", "https://github.com/a/b"} {
+		if _, _, ok := parseReleaseURL(u); ok {
+			t.Errorf("parseReleaseURL(%q) should fail", u)
+		}
+	}
+}
