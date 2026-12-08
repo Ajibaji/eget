@@ -26,6 +26,7 @@ type InstalledEntry struct {
 	Asset          string                 `toml:"asset"`
 	Tool           string                 `toml:"tool,omitempty"`
 	ExtractedFiles []string               `toml:"extracted_files"`
+	CreatedDirs    []string               `toml:"created_dirs,omitempty"`
 	Options        map[string]interface{} `toml:"options"`
 	Version        string                 `toml:"version,omitempty"`
 	Tag            string                 `toml:"tag,omitempty"`
@@ -128,12 +129,8 @@ func normalizeRepoName(target string) string {
 			path = strings.TrimSuffix(path, "/")
 			path = strings.TrimSuffix(path, ".git")
 			// Take only user/repo part
-			if idx := strings.Index(path, "/"); idx > 0 {
-				repoPart := path[:idx+1+strings.Index(path[idx+1:], "/")]
-				if repoPart == "" {
-					repoPart = path
-				}
-				return strings.TrimSuffix(repoPart, "/")
+			if parts := strings.SplitN(path, "/", 3); len(parts) >= 2 {
+				return parts[0] + "/" + strings.TrimSuffix(parts[1], ".git")
 			}
 			return path
 		}
@@ -248,14 +245,23 @@ func getReleaseInfo(repo, url string) (string, time.Time, error) {
 	return release.TagName, release.CreatedAt, nil
 }
 
-// recordInstallation records a successful installation
-func recordInstallation(target, url, tool string, opts Flags, extractedFiles []string) error {
+// recordInstallation records a successful installation. Files and directories
+// from a previous installation of the same package that are still on disk are
+// kept, so --remove also cleans up anything left behind by older versions.
+func recordInstallation(target, url, tool string, opts Flags, extractedFiles, createdDirs []string) error {
 	config, err := loadInstalledConfig()
 	if err != nil {
 		return err
 	}
 
 	repoKey := normalizeRepoName(target)
+
+	files := absPaths(extractedFiles)
+	dirs := absPaths(createdDirs)
+	if prev, ok := config.Installed[repoKey]; ok {
+		files = mergeExisting(files, prev.ExtractedFiles, true)
+		dirs = mergeExisting(dirs, prev.CreatedDirs, true)
+	}
 
 	// Try to get release information
 	tag, releaseDate, _ := getReleaseInfo(repoKey, url)
@@ -267,7 +273,8 @@ func recordInstallation(target, url, tool string, opts Flags, extractedFiles []s
 		URL:            url,
 		Asset:          filepath.Base(url),
 		Tool:           tool,
-		ExtractedFiles: extractedFiles,
+		ExtractedFiles: files,
+		CreatedDirs:    dirs,
 		Options:        extractOptionsMap(opts),
 		Tag:            tag,
 		ReleaseDate:    releaseDate,
@@ -282,17 +289,35 @@ func recordInstallation(target, url, tool string, opts Flags, extractedFiles []s
 	return saveInstalledConfig(config)
 }
 
-// removeInstalled removes an installed package from tracking
-func removeInstalled(target string) error {
-	config, err := loadInstalledConfig()
-	if err != nil {
-		return err
+// absPaths returns the absolute form of each path, without duplicates.
+func absPaths(paths []string) []string {
+	return mergeExisting(nil, paths, false)
+}
+
+// mergeExisting appends to paths (already absolute) the paths in prev that are
+// not yet present, making them absolute. With onlyExisting, paths from prev
+// that are no longer on disk are dropped.
+func mergeExisting(paths, prev []string, onlyExisting bool) []string {
+	seen := make(map[string]bool, len(paths)+len(prev))
+	out := make([]string, 0, len(paths)+len(prev))
+	for _, p := range paths {
+		seen[p] = true
+		out = append(out, p)
 	}
-
-	repoKey := normalizeRepoName(target)
-	delete(config.Installed, repoKey)
-
-	return saveInstalledConfig(config)
+	for _, p := range prev {
+		p = absPath(p)
+		if seen[p] {
+			continue
+		}
+		if onlyExisting {
+			if _, err := os.Lstat(p); err != nil {
+				continue
+			}
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
 }
 
 // listInstalled displays all installed packages

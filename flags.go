@@ -36,9 +36,9 @@ type CliFlags struct {
 	Rate          bool      `long:"rate" description:"show GitHub API rate limiting information"`
 	ListInstalled bool      `long:"list-installed" description:"list all installed packages"`
 	UpgradeAll    bool      `long:"upgrade-all" description:"upgrade all installed packages that have newer versions"`
-	DryRun        bool      `long:"dry-run" description:"show what would be done without making changes"`
+	DryRun        bool      `long:"dry-run" description:"show what would be done without making changes (with --upgrade-all or --remove)"`
 	Interactive   bool      `long:"interactive" description:"interactively select packages to upgrade"`
-	Remove        *bool     `short:"r" long:"remove" description:"remove the given file from $EGET_BIN or the current directory"`
+	Remove        *bool     `short:"r" long:"remove" description:"remove an installed package and all of its files, or the given file from $EGET_BIN or the current directory"`
 	Version       bool      `short:"v" long:"version" description:"show version information"`
 	Help          bool      `short:"h" long:"help" description:"show this help message"`
 	DownloadAll   bool      `short:"D" long:"download-all" description:"download all projects defined in the config file"`

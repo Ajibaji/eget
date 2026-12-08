@@ -115,7 +115,7 @@ header: Eget Manual
 
   `--remove`
 
-:    Remove the target file from `$EGET_BIN` (or the current directory if unset). Note that this flag is boolean, and means eget will treat `TARGET` as a file to be removed.
+:    Remove an installed package. `TARGET` may be the repository (**`eget --remove junegunn/fzf`**), its URL, the tool or repository name, or the name or path of an installed file (**`eget --remove nvim`**). Every file and directory recorded for the package is deleted, including directories extracted with `--all` and versions left behind by upgrades, along with directories eget created for the install once they are empty; the package then stops being tracked. Use `--dry-run` to see what would be removed. Targets that are not tracked are treated as a file to remove from `$EGET_BIN` (or the current directory if unset).
 
   `-k, --disable-ssl`
 

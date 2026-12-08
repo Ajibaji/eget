@@ -434,21 +434,9 @@ func main() {
 	}
 
 	if opts.Remove {
-		ebin := os.Getenv("EGET_BIN")
-		err := os.Remove(filepath.Join(ebin, target))
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			// Continue to remove from tracking even if file removal failed
-		} else {
-			fmt.Printf("Removed `%s`\n", filepath.Join(ebin, target))
+		if err := removeTarget(target, cli.DryRun, os.Stdout); err != nil {
+			fatal(err)
 		}
-
-		// Also remove from installed tracking
-		err = removeInstalled(target)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to remove from installed tracking: %v\n", err)
-		}
-
 		os.Exit(0)
 	}
 
@@ -604,6 +592,7 @@ func main() {
 	}
 
 	extractedFiles := make([]string, 0, len(bins))
+	var createdDirs []string
 
 	extract := func(bin ExtractedFile) string {
 		mode := bin.Mode()
@@ -617,6 +606,8 @@ func main() {
 			out = filepath.Join(opts.Output, out)
 		} else if opts.Output != "" && (opts.All || os.IsPathSeparator(opts.Output[len(opts.Output)-1])) {
 			// --all, or a path ending in a separator, means a directory
+			// record the --to directory itself (and its parents) if eget creates it
+			createdDirs = append(createdDirs, missingDirs(filepath.Join(absPath(opts.Output), "x"))...)
 			os.MkdirAll(opts.Output, 0755)
 			out = filepath.Join(opts.Output, out)
 		} else {
@@ -632,6 +623,9 @@ func main() {
 			}
 		}
 
+		if out != "-" {
+			createdDirs = append(createdDirs, missingDirs(absPath(out))...)
+		}
 		err = bin.Extract(out)
 		if err != nil {
 			fatal(err)
@@ -657,7 +651,7 @@ func main() {
 
 	// Record successful installation
 	if !opts.DLOnly && len(extractedFiles) > 0 {
-		err = recordInstallation(target, url, tool, opts, extractedFiles)
+		err = recordInstallation(target, url, tool, opts, extractedFiles, createdDirs)
 		if err != nil {
 			// Log warning but don't fail the installation
 			fmt.Fprintf(os.Stderr, "Warning: failed to record installation: %v\n", err)
