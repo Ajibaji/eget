@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,15 +33,7 @@ func IsUrl(s string) bool {
 	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
-// Cut is strings.Cut
-func Cut(s, sep string) (before, after string, found bool) {
-	if i := strings.Index(s, sep); i >= 0 {
-		return s[:i], s[i+len(sep):], true
-	}
-	return s, "", false
-}
-
-var ghrgx = regexp.MustCompile(`^(http(s)?://)?github\.com/[\w,\-,_]+/[\w,\-,_]+(.git)?(/)?$`)
+var ghrgx = regexp.MustCompile(`^(https?://)?github\.com/[\w.-]+/[\w.-]+/?$`)
 
 // IsGithubUrl returns true if s is a URL with github.com as the host.
 func IsGithubUrl(s string) bool {
@@ -47,8 +41,8 @@ func IsGithubUrl(s string) bool {
 }
 
 func IsLocalFile(s string) bool {
-	_, err := os.Stat(s)
-	return err == nil
+	fi, err := os.Stat(s)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // replaceTagInURL replaces the tag in a GitHub release URL with a new tag
@@ -90,15 +84,17 @@ func checksumAsset(asset string, assets []string) string {
 // URLs, the tool name is unknown and remains empty).
 func getFinder(project string, opts *Flags) (finder Finder, tool string) {
 	if IsLocalFile(project) || (IsUrl(project) && !IsGithubUrl(project)) {
+		project = substituteTemplateVars(project, opts.System)
+
 		finder = &DirectAssetFinder{
 			URL: project,
 		}
 		opts.System = "all"
 	} else {
 		if IsGithubUrl(project) {
-			_, after, found := Cut(project, "github.com/")
+			_, after, found := strings.Cut(project, "github.com/")
 			if found {
-				project = strings.Trim(after, "/")
+				project = strings.TrimSuffix(strings.Trim(after, "/"), ".git")
 			} else {
 				fatal(fmt.Sprintf("invalid GitHub repo URL %s", project))
 			}
@@ -132,9 +128,7 @@ func getFinder(project string, opts *Flags) (finder Finder, tool string) {
 
 			var mint time.Time
 			if opts.UpgradeOnly {
-				parts := strings.Split(project, "/")
-				last := parts[len(parts)-1]
-				mint = bintime(last, opts.Output)
+				mint = bintime(tool, opts.Binary)
 			}
 
 			finder = &GithubAssetFinder{
@@ -203,32 +197,32 @@ func getDetector(opts *Flags) (detector Detector, err error) {
 	return detector, err
 }
 
+// assetName returns the file name of a URL or local path, without any ?query.
+func assetName(s string) string {
+	if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
+		return path.Base(u.Path)
+	}
+	return filepath.Base(s)
+}
+
 // Determine which extractor to use. If --download-only is provided, we
 // just "extract" the downloaded archive to itself. Otherwise we try to
 // extract the literal file provided by --file, or by default we just
 // extract a binary with the tool name that was possibly auto-detected
 // above.
-func getExtractor(url, tool string, opts *Flags) (extractor Extractor, err error) {
+func getExtractor(asset, tool string, opts *Flags) (Extractor, error) {
+	name := assetName(asset)
 	if opts.DLOnly {
-		extractor = &SingleFileExtractor{
-			Name:   path.Base(url),
-			Rename: path.Base(url),
-			Decompress: func(r io.Reader) (io.Reader, error) {
-				return r, nil
-			},
-		}
-	} else if opts.ExtractFile != "" {
+		return &SingleFileExtractor{Name: name, Rename: name, Decompress: nodecomp}, nil
+	}
+	if opts.ExtractFile != "" {
 		gc, err := NewGlobChooser(opts.ExtractFile)
 		if err != nil {
 			return nil, err
 		}
-		extractor = NewExtractor(path.Base(url), tool, gc)
-	} else {
-		extractor = NewExtractor(path.Base(url), tool, &BinaryChooser{
-			Tool: tool,
-		})
+		return NewExtractor(name, tool, gc), nil
 	}
-	return extractor, nil
+	return NewExtractor(name, tool, &BinaryChooser{Tool: tool}), nil
 }
 
 // Write an extracted file to disk with a new name.
@@ -239,17 +233,27 @@ func writeFile(data []byte, rename string, mode fs.FileMode) error {
 		return err
 	}
 
-	// remove file if it exists already
-	os.Remove(rename)
 	// make parent directories if necessary
 	os.MkdirAll(filepath.Dir(rename), 0755)
 
-	f, err := os.OpenFile(rename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	// write to a temp file and rename it over the target, so a failed write
+	// never destroys the existing file (and a running binary can be replaced)
+	tmp := rename + ".eget-tmp"
+	os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, rename)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
 	return err
 }
 
@@ -260,40 +264,40 @@ func userSelect(choices []interface{}) int {
 	for i, c := range choices {
 		fmt.Fprintf(os.Stderr, "(%d) %v\n", i+1, c)
 	}
-	var choice int
 	for {
 		fmt.Fprint(os.Stderr, "Enter selection number: ")
-		_, err := fmt.Scanf("%d", &choice)
+		line, err := stdin.ReadString('\n')
+		if line == "" && err != nil {
+			fatal("Error reading selection")
+		}
+		choice, err := strconv.Atoi(strings.TrimSpace(line))
 		if err == nil && (choice <= 0 || choice > len(choices)) {
 			err = fmt.Errorf("%d is out of bounds", choice)
 		}
 		if err == nil {
-			break
+			return choice
 		}
-
-		if errors.Is(err, io.EOF) {
-			fatal("Error reading selection")
-		}
-
 		fmt.Fprintf(os.Stderr, "Invalid selection: %v\n", err)
 	}
-	return choice
 }
+
+// shared so a second prompt in the same run sees input the first one buffered
+var stdin = bufio.NewReader(os.Stdin)
 
 func bintime(bin string, to string) (t time.Time) {
 	file := ""
 	dir := "."
-	if to != "" && IsDirectory(to) {
-		// direct directory
-		dir = to
-	} else if ebin := os.Getenv("EGET_BIN"); ebin != "" {
+	if ebin := os.Getenv("EGET_BIN"); ebin != "" {
 		dir = ebin
 	}
 
-	if to != "" && !strings.ContainsRune(to, os.PathSeparator) {
+	if to != "" && IsDirectory(to) {
+		// direct directory
+		dir = to
+	} else if to != "" && !strings.ContainsRune(to, os.PathSeparator) {
 		// path joined possible with eget bin
 		bin = to
-	} else if to != "" && !IsDirectory(to) {
+	} else if to != "" {
 		// direct path
 		file = to
 	}
@@ -309,7 +313,6 @@ func bintime(bin string, to string) (t time.Time) {
 }
 
 func downloadConfigRepositories(config *Config) error {
-	hasError := false
 	errorList := []error{}
 
 	binary, err := os.Executable()
@@ -319,19 +322,20 @@ func downloadConfigRepositories(config *Config) error {
 	}
 
 	for name := range config.Repositories {
-		cmd := exec.Command(binary, name)
+		// one at a time, so interactive prompts don't share stdin. The child
+		// gets our flags too; the env var stops it from running -D again.
+		cmd := exec.Command(binary, append(os.Args[1:], name)...)
+		cmd.Env = append(os.Environ(), "EGET_DOWNLOAD_ALL_CHILD=1")
+		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
 
-		err := cmd.Run()
-		if err != nil {
-			hasError = true
-			errorList = append(errorList, err)
+		if err := cmd.Run(); err != nil {
+			errorList = append(errorList, fmt.Errorf("%s: %w", name, err))
 		}
 	}
 
-	if hasError {
+	if len(errorList) > 0 {
 		return fmt.Errorf("one or more errors occurred while downloading: %v", errorList)
 	}
 
@@ -366,7 +370,7 @@ func main() {
 		fatal(err)
 	}
 
-	err = SetGlobalOptionsFromConfig(config, flagparser, &opts, cli)
+	err = SetGlobalOptionsFromConfig(config, &opts, cli)
 	if err != nil {
 		fatal(err)
 	}
@@ -404,12 +408,12 @@ func main() {
 		target = args[0]
 	}
 
-	err = SetProjectOptionsFromConfig(config, flagparser, &opts, cli, target)
+	err = SetProjectOptionsFromConfig(config, &opts, cli, target)
 	if err != nil {
 		fatal(err)
 	}
 
-	if cli.DownloadAll {
+	if cli.DownloadAll && os.Getenv("EGET_DOWNLOAD_ALL_CHILD") == "" {
 		err = downloadConfigRepositories(config)
 
 		if err != nil {
@@ -611,7 +615,8 @@ func main() {
 			out = "-"
 		} else if opts.Output != "" && IsDirectory(opts.Output) {
 			out = filepath.Join(opts.Output, out)
-		} else if opts.Output != "" && opts.All {
+		} else if opts.Output != "" && (opts.All || os.IsPathSeparator(opts.Output[len(opts.Output)-1])) {
+			// --all, or a path ending in a separator, means a directory
 			os.MkdirAll(opts.Output, 0755)
 			out = filepath.Join(opts.Output, out)
 		} else {

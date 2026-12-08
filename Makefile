@@ -22,6 +22,7 @@ eget:
 	go build -trimpath -ldflags "-s -w $(GOVARS)" .
 
 test: eget
+	go test ./...
 	cd test; EGET_CONFIG=eget.toml EGET_BIN= TEST_EGET=../eget go run test_eget.go
 
 eget.1: man/eget.md

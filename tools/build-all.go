@@ -11,11 +11,6 @@ import (
 	"sync"
 )
 
-type Target struct {
-	OS   string
-	Arch string
-}
-
 func main() {
 	targets := []struct {
 		OS   string

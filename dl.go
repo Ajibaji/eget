@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	pb "github.com/schollz/progressbar/v3"
@@ -22,6 +23,9 @@ func tokenFrom(s string) (string, error) {
 			return "", err
 		}
 		b, err := os.ReadFile(f)
+		if err != nil {
+			return "", err
+		}
 		return strings.TrimRight(string(b), "\r\n"), nil
 	}
 	return s, nil
@@ -39,13 +43,22 @@ func getGithubToken() (string, error) {
 	return "", ErrNoToken
 }
 
-func SetAuthHeader(req *http.Request) *http.Request {
-	token, err := getGithubToken()
-	if err != nil && !errors.Is(err, ErrNoToken) {
-		fmt.Fprintln(os.Stderr, "warning: not using github token:", err)
-	}
+// the token is looked up once per run so a bad token file warns only once
+var (
+	tokenOnce sync.Once
+	token     string
+	tokenErr  error
+)
 
-	if req.URL.Scheme == "https" && req.Host == "api.github.com" && err == nil {
+func SetAuthHeader(req *http.Request) *http.Request {
+	tokenOnce.Do(func() {
+		token, tokenErr = getGithubToken()
+		if tokenErr != nil && !errors.Is(tokenErr, ErrNoToken) {
+			fmt.Fprintln(os.Stderr, "warning: not using github token:", tokenErr)
+		}
+	})
+
+	if req.URL.Scheme == "https" && req.Host == "api.github.com" && tokenErr == nil {
 		if opts.DisableSSL {
 			fmt.Fprintln(os.Stderr, "error: cannot use GitHub token if SSL verification is disabled")
 			os.Exit(1)
@@ -54,6 +67,20 @@ func SetAuthHeader(req *http.Request) *http.Request {
 	}
 
 	return req
+}
+
+// client is built on first use, after opts (DisableSSL) has been set, and
+// reused so connections are kept alive across requests.
+var client *http.Client
+
+func httpClient() *http.Client {
+	if client == nil {
+		client = &http.Client{Transport: &http.Transport{
+			Proxy:           http.ProxyFromEnvironment,
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: opts.DisableSSL},
+		}}
+	}
+	return client
 }
 
 func Get(url string) (*http.Response, error) {
@@ -65,12 +92,7 @@ func Get(url string) (*http.Response, error) {
 
 	req = SetAuthHeader(req)
 
-	proxyClient := &http.Client{Transport: &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: opts.DisableSSL},
-	}}
-
-	return proxyClient.Do(req)
+	return httpClient().Do(req)
 }
 
 type RateLimitJson struct {
@@ -111,7 +133,7 @@ func GetRateLimit() (RateLimit, error) {
 
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient().Do(req)
 	if err != nil {
 		return RateLimit{}, err
 	}

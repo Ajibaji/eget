@@ -24,26 +24,30 @@ built for. This is done by matching a regular expression for each
 OS/architecture that Eget knows about. The match rules are shown below, and are
 case insensitive.
 
-| OS            | Match Rule           |
-| ------------- | -------------------- |
-| `darwin`      | `darwin\|mac.?os\|osx` |
-| `windows`     | `win\|windows`        |
-| `linux`       | `linux`              |
-| `netbsd`      | `netbsd`             |
-| `openbsd`     | `openbsd`            |
-| `freebsd`     | `freebsd`            |
-| `android`     | `android`            |
-| `illumos`     | `illumos`            |
-| `solaris`     | `solaris`            |
-| `plan9`       | `plan9`              |
+| OS            | Match Rule                                  |
+| ------------- | ------------------------------------------- |
+| `darwin`      | `darwin\|mac.?(os)?\|osx`                    |
+| `windows`     | `[^r]win\|windows`                           |
+| `linux`       | `linux\|ubuntu` (but not `android`)          |
+| `netbsd`      | `netbsd`                                    |
+| `openbsd`     | `openbsd`                                   |
+| `freebsd`     | `freebsd`                                   |
+| `android`     | `android`                                   |
+| `illumos`     | `illumos`                                   |
+| `solaris`     | `solaris`                                   |
+| `plan9`       | `plan9`                                     |
 
-| Architecture  | Match Rule                    |
-| ------------- | ----------------------------- |
-| `amd64`       | `x64\|amd64\|x86(-\|_)?64`       |
-| `386`         | `x32\|amd32\|x86(-\|_)?32\|i?386` |
-| `arm`         | `arm`                         |
-| `arm64`       | `arm64\|armv8\|aarch64`                 |
-| `riscv64`     | `riscv64`                     |
+| Architecture  | Match Rule                        |
+| ------------- | --------------------------------- |
+| `amd64`       | `x64\|amd64\|x86(-\|_)?64`         |
+| `386`         | `x32\|amd32\|x86(-\|_)?32\|i?386`  |
+| `arm`         | `arm32\|armv6\|arm\b` (not `armv7`) |
+| `arm64`       | `arm64\|armv8\|aarch64`            |
+| `riscv64`     | `riscv64`                         |
+
+Some file types are priority matches: `.exe` on Windows and `.appimage` on
+Linux. A single priority match is picked over any other asset, unless its name
+matches a different architecture than the target one.
 
 If you would like a new OS/Architecture to be added, or find a case where the
 auto-detection is not adequate (within reason), please open an issue.

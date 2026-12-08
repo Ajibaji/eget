@@ -7,14 +7,6 @@ import (
 	"strings"
 )
 
-func Home() (string, error) {
-	userData, err := user.Current()
-	if err != nil {
-		return "", fmt.Errorf("find homedir: %w", err)
-	}
-	return userData.HomeDir, err
-}
-
 // Expand takes a path as input and replaces ~ at the start of the path with the user's
 // home directory. Does nothing if the path does not start with '~'.
 func Expand(path string) (string, error) {

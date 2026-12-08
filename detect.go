@@ -68,8 +68,9 @@ var (
 		regex: regexp.MustCompile(`(?i)(darwin|mac.?(os)?|osx)`),
 	}
 	OSWindows = OS{
-		name:  "windows",
-		regex: regexp.MustCompile(`(?i)([^r]win|windows)`),
+		name:     "windows",
+		regex:    regexp.MustCompile(`(?i)([^r]win|windows)`),
+		priority: regexp.MustCompile(`\.exe$`),
 	}
 	OSLinux = OS{
 		name:     "linux",
@@ -228,6 +229,32 @@ func NewSystemDetector(sos, sarch string) (*SystemDetector, error) {
 	}, nil
 }
 
+// checksums, signatures and SBOMs published next to binaries; never installed
+// (checksums are still used later by the verifier)
+var metadataSuffixes = []string{
+	".sha256", ".sha256sum", ".sha512", ".sha512sum", ".md5",
+	".sig", ".asc", ".pem", ".cert", ".json", ".jsonl", ".sbom",
+}
+
+func isMetadata(asset string) bool {
+	for _, s := range metadataSuffixes {
+		if strings.HasSuffix(strings.ToLower(asset), s) {
+			return true
+		}
+	}
+	return false
+}
+
+// otherArch reports whether s names a known architecture other than d's.
+func (d *SystemDetector) otherArch(s string) bool {
+	for _, a := range goarchmap {
+		if a.name != d.Arch.name && a.Match(s) {
+			return true
+		}
+	}
+	return false
+}
+
 // Detect extracts the assets that match this detector's OS/Arch pair. If one
 // direct OS/Arch match is found, it is returned.  If multiple OS/Arch matches
 // are found they are returned as candidates. If multiple assets that only
@@ -240,16 +267,16 @@ func (d *SystemDetector) Detect(assets []string) (string, []string, error) {
 	var candidates []string
 	all := make([]string, 0, len(assets))
 	for _, a := range assets {
-		if strings.HasSuffix(a, ".sha256") || strings.HasSuffix(a, ".sha256sum") {
-			// skip checksums (they will be checked later by the verifier)
+		if isMetadata(a) {
 			continue
 		}
 
 		os, extra := d.Os.Match(a)
-		if extra {
+		arch := d.Arch.Match(a)
+		// a priority file type built for another CPU is not a priority match
+		if extra && (arch || !d.otherArch(a)) {
 			priority = append(priority, a)
 		}
-		arch := d.Arch.Match(a)
 		if os && arch {
 			matches = append(matches, a)
 		}
@@ -261,7 +288,7 @@ func (d *SystemDetector) Detect(assets []string) (string, []string, error) {
 	if len(priority) == 1 {
 		return priority[0], nil, nil
 	} else if len(priority) > 1 {
-		return "", priority, fmt.Errorf("%d priority matches found", len(matches))
+		return "", priority, fmt.Errorf("%d priority matches found", len(priority))
 	} else if len(matches) == 1 {
 		return matches[0], nil, nil
 	} else if len(matches) > 1 {
